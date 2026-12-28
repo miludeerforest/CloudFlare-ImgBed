@@ -2,6 +2,7 @@ name: Upstream Sync
 
 permissions:
   contents: write
+  actions: write
   issues: write
 
 on:
@@ -26,12 +27,21 @@ jobs:
     if: ${{ github.event.repository.fork }}
 
     steps:
+      - name: Check sync token
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "::error::Configure the SYNC_TOKEN repository secret with Contents and Workflows write permissions for this repository."
+            exit 1
+          fi
+
       - name: Checkout target repo
         uses: actions/checkout@v6
         with:
           ref: main
           fetch-depth: 0
-          persist-credentials: false
+          token: ${{ secrets.SYNC_TOKEN }}
 
       - name: Check breaking update policy
         id: breaking_guard
@@ -42,28 +52,32 @@ jobs:
           ALLOW_BREAKING_UPDATE: ${{ github.event_name == 'workflow_dispatch' && inputs.confirm_breaking_update == true }}
         run: bash .github/breaking-updates/scripts/breaking-update-guard.sh check
 
-      - name: Check sync token
-        if: steps.breaking_guard.outputs.blocked != 'true'
-        env:
-          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
-        run: |
-          if [ -z "$SYNC_TOKEN" ]; then
-            echo "::error::Configure the SYNC_TOKEN repository secret with Contents and Workflows write permissions for this repository."
-            exit 1
-          fi
-
       - name: Sync upstream changes
         id: sync
         if: steps.breaking_guard.outputs.blocked != 'true'
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
-        with:
-          upstream_sync_repo: MarSeventh/CloudFlare-ImgBed
-          upstream_sync_branch: main
-          target_sync_branch: main
-          # The token must allow writing repository contents and workflow files.
-          # Pushes to main trigger deploy-worker.yml; no extra dispatch is needed.
-          target_repo_token: ${{ secrets.SYNC_TOKEN }}
-          test_mode: false
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Merge only the revision fetched and checked by the breaking update guard.
+          upstream_ref=refs/remotes/cloudflare-imgbed-upstream/main
+          if git merge-base --is-ancestor "$upstream_ref" HEAD; then
+            echo "Fork is already up to date."
+            exit 0
+          fi
+
+          git config user.name "GH Action - Upstream Sync"
+          git config user.email "action@github.com"
+          git log --oneline "HEAD..$upstream_ref"
+
+          if ! git merge --no-edit "$upstream_ref"; then
+            echo "::error::Upstream merge failed. Check the Git output above and resolve any conflicts before retrying."
+            git merge --abort || true
+            exit 1
+          fi
+
+          git push origin HEAD:main
+          echo "updated=true" >> "$GITHUB_OUTPUT"
 
       - name: Complete breaking update notices
         if: steps.sync.outcome == 'success'
